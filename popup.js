@@ -40,11 +40,12 @@ function queryActiveTabs() {
 function analyzeYoutubeUrl(rawUrl) {
     const result = {
         isValid: false,
-        type: 'invalid', // 'single_only' | 'both' | 'playlist_only' | 'invalid'
+        type: 'invalid', // 'single_only' | 'both' | 'playlist_only' | 'channel' | 'invalid'
         videoId: null,
         listId: null,
         singleUrl: null,
         playlistUrl: null,
+        channelUrl: null,
     };
     if (!rawUrl || typeof rawUrl !== 'string') return result;
 
@@ -109,6 +110,25 @@ function analyzeYoutubeUrl(rawUrl) {
             result.type = 'single_only';
         } else if (listId) {
             result.type = 'playlist_only';
+        } else if (host !== 'youtu.be' && pathParts.length > 0) {
+            const first = pathParts[0];
+            const firstLower = first.toLowerCase();
+            let channelBase = null;
+            if (first.startsWith('@') && first.length > 1) {
+                channelBase = first;
+            } else if (
+                ['channel', 'c', 'user'].includes(firstLower) &&
+                pathParts.length >= 2
+            ) {
+                channelBase = `${first}/${pathParts[1]}`;
+            }
+            if (channelBase) {
+                result.type = 'channel';
+                result.isValid = true;
+                result.channelUrl = `https://www.youtube.com/${channelBase}/playlists`;
+                return result;
+            }
+            return result;
         } else {
             return result;
         }
@@ -175,6 +195,18 @@ const extractListEl = document.getElementById('extract-list');
 const qualitySelect = document.getElementById('quality');
 const enqueueBtn = document.getElementById('enqueueBtn');
 
+const channelSection = document.getElementById('channel-section');
+const extractedChTitle = document.getElementById('extracted-ch-title');
+const customChannelFolderInput = document.getElementById(
+    'customChannelFolderInput',
+);
+const selectAllChannelCheckbox = document.getElementById(
+    'selectAllChannelCheckbox',
+);
+const channelPlaylistListEl = document.getElementById('channel-playlist-list');
+const channelQualitySelect = document.getElementById('channelQuality');
+const enqueueChannelBtn = document.getElementById('enqueueChannelBtn');
+
 const queueSection = document.getElementById('queue-section');
 const queueListEl = document.getElementById('queue-list');
 const queueCounter = document.getElementById('queue-counter');
@@ -190,6 +222,7 @@ const FALLBACK_QUALITIES = [
 ];
 
 let lastRenderedExtractSignature = null;
+let lastRenderedChannelSignature = null;
 
 function triggerShake() {
     if (!modeLabel) return;
@@ -235,6 +268,9 @@ function updateLinkBadgeAndToggle(rawUrl, syncWithBg = false) {
                 allowPlaylist: true,
             });
         }
+    } else if (info.type === 'channel') {
+        linkTypeBadge.textContent = 'پلی‌لیست‌های کانال';
+        linkTypeBadge.classList.add('t-playlist');
     } else {
         linkTypeBadge.textContent = rawUrl.trim()
             ? 'لینک نامعتبر'
@@ -266,7 +302,13 @@ function renderUI(state) {
         allowPlaylistCheckbox.checked = state.allowPlaylist;
     }
 
-    if (!urlInput.value.trim()) {
+    if (
+        !urlInput.value.trim() &&
+        state.extractedChannel &&
+        state.extractedChannel.url
+    ) {
+        urlInput.value = state.extractedChannel.url;
+    } else if (!urlInput.value.trim()) {
         if (state.extractedPlaylist && state.extractedPlaylist.url) {
             urlInput.value = state.extractedPlaylist.url;
         } else if (state.lastUrl) {
@@ -403,7 +445,10 @@ function renderUI(state) {
         const selectedCount = vids.filter((v) => v.selected).length;
 
         if (isPl) {
-            extractedPlTitle.textContent = `ویدیوهای پلی‌لیست (${selectedCount} از ${vids.length} انتخاب شده)`;
+            const hiddenCount = state.extractedPlaylist.hidden_count || 0;
+            const hiddenPart =
+                hiddenCount > 0 ? ` • ${hiddenCount} مخفی/غیرقابل دسترس` : '';
+            extractedPlTitle.textContent = `ویدیوهای پلی‌لیست (${selectedCount} از ${vids.length}${hiddenPart})`;
             selectAllContainer.style.display = 'flex';
             selectAllCheckbox.checked = selectedCount === vids.length;
             selectAllCheckbox.indeterminate =
@@ -530,6 +575,133 @@ function renderUI(state) {
         lastRenderedExtractSignature = null;
     }
 
+    if (
+        state.extractedChannel &&
+        state.extractedChannel.playlists &&
+        state.extractedChannel.playlists.length > 0
+    ) {
+        channelSection.style.display = 'block';
+        const pls = state.extractedChannel.playlists;
+        const selectedCount = pls.filter((p) => p.selected).length;
+
+        extractedChTitle.textContent = `پلی‌لیست‌های کانال (${selectedCount} از ${pls.length} انتخاب شده)`;
+        selectAllChannelCheckbox.checked = selectedCount === pls.length;
+        selectAllChannelCheckbox.indeterminate =
+            selectedCount > 0 && selectedCount < pls.length;
+
+        if (document.activeElement !== customChannelFolderInput) {
+            customChannelFolderInput.value =
+                state.extractedChannel.title || '';
+        }
+
+        const chQualities =
+            state.extractedChannel.qualities &&
+            state.extractedChannel.qualities.length > 0
+                ? state.extractedChannel.qualities
+                : FALLBACK_QUALITIES;
+
+        const chSignature = JSON.stringify({
+            id: state.extractedChannel.extract_id || state.extractedChannel.url,
+            pLen: pls.length,
+            qLen: chQualities.length,
+        });
+
+        if (chSignature !== lastRenderedChannelSignature) {
+            lastRenderedChannelSignature = chSignature;
+
+            channelQualitySelect.innerHTML = '';
+            chQualities.forEach((q) => {
+                const opt = document.createElement('option');
+                opt.value = q.value;
+                opt.textContent = q.label;
+                if (q.value === state.selectedQuality) {
+                    opt.selected = true;
+                }
+                channelQualitySelect.appendChild(opt);
+            });
+
+            channelPlaylistListEl.innerHTML = '';
+            pls.forEach((pl) => {
+                const li = document.createElement('li');
+                const rowDiv = document.createElement('div');
+                rowDiv.className = 'vid-row';
+
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.dataset.chPlIndex = String(pl.index);
+                cb.checked = pl.selected;
+                cb.title = 'انتخاب این پلی‌لیست برای دانلود';
+                cb.addEventListener('change', async () => {
+                    const s = await sendMsg({
+                        action: 'TOGGLE_CHANNEL_PLAYLIST_SELECT',
+                        index: pl.index,
+                        selected: cb.checked,
+                    });
+                    renderUI(s);
+                });
+                rowDiv.appendChild(cb);
+
+                const idxBadge = document.createElement('span');
+                idxBadge.className = 'vid-index-badge';
+                idxBadge.textContent = String(pl.index).padStart(2, '0');
+                rowDiv.appendChild(idxBadge);
+
+                const titleInput = document.createElement('input');
+                titleInput.type = 'text';
+                titleInput.className = 'vid-title-input';
+                titleInput.dataset.chPlTitleIndex = String(pl.index);
+                titleInput.value = pl.title;
+                titleInput.placeholder = 'نام پوشه پلی‌لیست...';
+                titleInput.title =
+                    'می‌توانید نام پوشه این پلی‌لیست را تغییر دهید';
+                titleInput.addEventListener('input', () => {
+                    sendMsg({
+                        action: 'UPDATE_CHANNEL_PLAYLIST_TITLE',
+                        index: pl.index,
+                        title: titleInput.value,
+                    });
+                });
+
+                rowDiv.appendChild(titleInput);
+                li.appendChild(rowDiv);
+                channelPlaylistListEl.appendChild(li);
+            });
+        } else {
+            const checkboxes = channelPlaylistListEl.querySelectorAll(
+                'input[type="checkbox"]',
+            );
+            checkboxes.forEach((cb) => {
+                const idx = Number(cb.dataset.chPlIndex);
+                const found = pls.find((p) => p.index === idx);
+                if (found && cb.checked !== found.selected) {
+                    cb.checked = found.selected;
+                }
+            });
+
+            const titleInputs = channelPlaylistListEl.querySelectorAll(
+                'input.vid-title-input',
+            );
+            titleInputs.forEach((inp) => {
+                if (document.activeElement === inp) return;
+                const idx = Number(inp.dataset.chPlTitleIndex);
+                const found = pls.find((p) => p.index === idx);
+                if (found && inp.value !== found.title) {
+                    inp.value = found.title;
+                }
+            });
+
+            if (
+                channelQualitySelect.value !== state.selectedQuality &&
+                chQualities.some((q) => q.value === state.selectedQuality)
+            ) {
+                channelQualitySelect.value = state.selectedQuality;
+            }
+        }
+    } else {
+        channelSection.style.display = 'none';
+        lastRenderedChannelSignature = null;
+    }
+
     if (state.queue && state.queue.length > 0) {
         queueSection.style.display = 'block';
         const doneCount = state.queue.filter((i) =>
@@ -567,11 +739,20 @@ function renderUI(state) {
             plSpan.className = 'item-pl';
             plSpan.innerHTML = ICONS.folder;
             const plText = document.createElement('span');
-            plText.textContent = `${item.playlist_title} (${qLabel})`;
+            const folderDisplay = item.channel_title
+                ? `${item.channel_title} / ${item.playlist_title}`
+                : item.playlist_title;
+            plText.textContent = `${folderDisplay} (${qLabel})`;
             plSpan.appendChild(plText);
 
             infoDiv.appendChild(titleSpan);
             infoDiv.appendChild(plSpan);
+            if (item.status === 'error' && item.errorDetail) {
+                const errReason = document.createElement('span');
+                errReason.className = 'item-err-reason';
+                errReason.textContent = item.errorDetail;
+                infoDiv.appendChild(errReason);
+            }
 
             const actionsDiv = document.createElement('div');
             actionsDiv.className = 'item-actions';
@@ -805,6 +986,37 @@ if (maxConcurrentSelect) {
         renderUI(state);
     });
 }
+
+customChannelFolderInput.addEventListener('input', () => {
+    sendMsg({
+        action: 'UPDATE_EXTRACTED_CHANNEL_TITLE',
+        title: customChannelFolderInput.value,
+    });
+});
+
+selectAllChannelCheckbox.addEventListener('change', async () => {
+    const state = await sendMsg({
+        action: 'SELECT_ALL_CHANNEL_PLAYLISTS',
+        selectAll: selectAllChannelCheckbox.checked,
+    });
+    renderUI(state);
+});
+
+channelQualitySelect.addEventListener('change', async () => {
+    const state = await sendMsg({
+        action: 'SET_SELECTED_QUALITY',
+        quality: channelQualitySelect.value,
+    });
+    renderUI(state);
+});
+
+enqueueChannelBtn.addEventListener('click', async () => {
+    const state = await sendMsg({
+        action: 'ENQUEUE_CHANNEL_PLAYLISTS',
+        quality: channelQualitySelect.value,
+    });
+    renderUI(state);
+});
 
 qualitySelect.addEventListener('change', async () => {
     const state = await sendMsg({

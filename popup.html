@@ -412,7 +412,8 @@
                 border: 1px solid rgba(244, 63, 94, 0.35);
                 border-radius: 11px;
                 padding: 11px;
-                margin-bottom: 10px;
+                margin-top: 10px;
+                margin-bottom: 0;
                 display: none;
                 box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
                 animation: fadeSlideUp 0.25s ease-out;
@@ -519,8 +520,9 @@
                 flex-direction: column;
                 gap: 8px;
                 margin-bottom: 9px;
-                max-height: 240px;
+                max-height: 360px;
                 overflow-y: auto;
+                scrollbar-gutter: stable;
             }
             .active-prog-item {
                 background: rgba(15, 23, 42, 0.72);
@@ -552,7 +554,8 @@
                 font-size: 9.5px;
             }
 
-            #selection-section {
+            #selection-section,
+            #channel-section {
                 background: var(--bg-card);
                 border: 1px solid var(--border-color);
                 border-radius: 11px;
@@ -701,6 +704,7 @@
             }
 
             #extract-list,
+            #channel-playlist-list,
             #queue-list {
                 max-height: 320px;
                 overflow-y: auto;
@@ -713,6 +717,7 @@
                 border-radius: 8px;
             }
             #extract-list li,
+            #channel-playlist-list li,
             #queue-list li {
                 padding: 6px 8px;
                 margin-bottom: 4px;
@@ -728,10 +733,12 @@
                     border-color 0.15s;
             }
             #extract-list li:last-child,
+            #channel-playlist-list li:last-child,
             #queue-list li:last-child {
                 margin-bottom: 0;
             }
             #extract-list li:hover,
+            #channel-playlist-list li:hover,
             #queue-list li:hover {
                 background: var(--bg-card-hover);
                 border-color: rgba(255, 255, 255, 0.07);
@@ -793,6 +800,13 @@
                 display: flex;
                 align-items: center;
                 gap: 4px;
+            }
+            .item-err-reason {
+                font-size: 9.5px;
+                color: #fda4af;
+                line-height: 1.35;
+                white-space: normal;
+                word-break: break-word;
             }
             .item-actions {
                 display: flex;
@@ -966,6 +980,11 @@
                 <option value="3">3 همزمان</option>
                 <option value="4">4 همزمان</option>
                 <option value="5">5 همزمان</option>
+                <option value="6">6 همزمان</option>
+                <option value="7">7 همزمان</option>
+                <option value="8">8 همزمان</option>
+                <option value="9">9 همزمان</option>
+                <option value="10">10 همزمان</option>
             </select>
         </div>
 
@@ -993,38 +1012,6 @@
             <div id="status">آماده به کار</div>
         </div>
 
-        <div id="live-progress-box">
-            <div id="active-downloads-list"></div>
-            <div class="control-btns">
-                <button id="pauseResumeBtn" class="btn-amber">
-                    <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 24 24"
-                        fill="currentColor"
-                    >
-                        <rect x="6" y="4" width="4" height="16" rx="1" />
-                        <rect x="14" y="4" width="4" height="16" rx="1" />
-                    </svg>
-                    <span>توقف موقت</span>
-                </button>
-                <button id="cancelCurrentBtn" class="btn-red">
-                    <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2.4"
-                        stroke-linecap="round"
-                    >
-                        <path d="M18 6 6 18M6 6l12 12" />
-                    </svg>
-                    <span>لغو فعال‌ها</span>
-                </button>
-            </div>
-        </div>
-
         <button
             id="resumeBannerBtn"
             class="btn-green"
@@ -1032,6 +1019,80 @@
         >
             ▶ ادامه دانلود صف (Resume)
         </button>
+
+        <div id="channel-section">
+            <div class="sec-header">
+                <span id="extracted-ch-title">پلی‌لیست‌های کانال</span>
+                <label class="select-all-label" id="selectAllChannelContainer">
+                    <input
+                        type="checkbox"
+                        id="selectAllChannelCheckbox"
+                        checked
+                    />
+                    <span>انتخاب همه</span>
+                </label>
+            </div>
+
+            <div class="folder-edit-box">
+                <span class="folder-edit-label">
+                    <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="#38bdf8"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                    >
+                        <path
+                            d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
+                        />
+                    </svg>
+                    <span>نام پوشه کانال:</span>
+                </span>
+                <input
+                    type="text"
+                    id="customChannelFolderInput"
+                    class="edit-input"
+                    placeholder="نام پوشه کانال..."
+                />
+            </div>
+
+            <ul id="channel-playlist-list"></ul>
+            <div class="quality-box">
+                <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="#38bdf8"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                >
+                    <polygon points="23 7 16 12 23 17 23 7" />
+                    <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+                </svg>
+                <span>کیفیت دانلود:</span>
+                <select id="channelQuality"></select>
+            </div>
+            <button id="enqueueChannelBtn" class="btn-green">
+                <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.3"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                >
+                    <path d="M12 5v14M5 12h14" />
+                </svg>
+                <span>استخراج و افزودن پلی‌لیست‌های انتخابی به صف</span>
+            </button>
+        </div>
 
         <div id="selection-section">
             <div class="sec-header">
@@ -1142,6 +1203,38 @@
                         />
                     </svg>
                     <span>حذف کل صف</span>
+                </button>
+            </div>
+        </div>
+
+        <div id="live-progress-box">
+            <div id="active-downloads-list"></div>
+            <div class="control-btns">
+                <button id="pauseResumeBtn" class="btn-amber">
+                    <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                    >
+                        <rect x="6" y="4" width="4" height="16" rx="1" />
+                        <rect x="14" y="4" width="4" height="16" rx="1" />
+                    </svg>
+                    <span>توقف موقت</span>
+                </button>
+                <button id="cancelCurrentBtn" class="btn-red">
+                    <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.4"
+                        stroke-linecap="round"
+                    >
+                        <path d="M18 6 6 18M6 6l12 12" />
+                    </svg>
+                    <span>لغو فعال‌ها</span>
                 </button>
             </div>
         </div>

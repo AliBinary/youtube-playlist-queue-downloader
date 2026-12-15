@@ -113,6 +113,110 @@ def strip_ansi(text):
     return re.sub(r"\x1b\[[0-9;]*m", "", str(text)).strip()
 
 
+def classify_download_error(err_msg):
+    """Classify yt-dlp error strings into clear Persian labels and reasons."""
+    clean = strip_ansi(err_msg or "")
+    low = clean.lower()
+
+    if "private video" in low or "sign in if you've been granted access" in low:
+        return (
+            "private",
+            "ویدیو خصوصی 🔒",
+            "این ویدیو خصوصی (Private) است و امکان دانلود آن وجود ندارد.",
+        )
+
+    if any(
+        k in low
+        for k in (
+            "members-only",
+            "join this channel",
+            "channel's members",
+            "subscribers-only",
+        )
+    ):
+        return (
+            "members_only",
+            "فقط اعضا ⭐",
+            "این ویدیو فقط برای اعضای ویژه کانال (Members-only) در دسترس است.",
+        )
+
+    if any(
+        k in low
+        for k in (
+            "copyright",
+            "blocked it in your country",
+            "available in your country",
+            "geo-restricted",
+            "who has blocked it",
+        )
+    ):
+        return (
+            "blocked",
+            "مسدودشده 🚫",
+            "این ویدیو به دلیل کپی‌رایت یا محدودیت منطقه‌ای در دسترس نیست.",
+        )
+
+    if any(
+        k in low
+        for k in (
+            "video unavailable",
+            "this video is unavailable",
+            "has been removed",
+            "account associated with this video has been terminated",
+            "uploader has not made this video available",
+            "deleted",
+            "no longer available",
+            "unavailable video",
+        )
+    ):
+        return (
+            "unavailable",
+            "مخفی / غیرقابل دسترس 🚫",
+            "این ویدیو در یوتیوب مخفی، حذف یا غیرقابل دسترس است.",
+        )
+
+    if any(
+        k in low
+        for k in (
+            "sign in to confirm your age",
+            "age-restricted",
+            "confirm you're not a bot",
+            "use --cookies",
+        )
+    ):
+        return (
+            "auth_required",
+            "نیاز به تایید حساب 🔑",
+            "این ویدیو محدودیت سنی دارد یا نیازمند تایید حساب یوتیوب است.",
+        )
+
+    if any(k in low for k in ("premieres in", "live event will begin", "is_upcoming")):
+        return (
+            "upcoming",
+            "پخش نشده ⏳",
+            "این ویدیو هنوز منتشر یا پخش زنده نشده است.",
+        )
+
+    if any(
+        k in low
+        for k in (
+            "timed out",
+            "connection",
+            "network",
+            "unable to download webpage",
+            "urlopen error",
+            "name resolution",
+        )
+    ):
+        return (
+            "network",
+            "خطای شبکه 🌐",
+            "خطا در اتصال به اینترنت یا یوتیوب؛ اتصال خود را بررسی و دوباره تلاش کنید.",
+        )
+
+    return ("error", "خطا ✗", clean or "خطای نامشخص در دانلود ویدیو")
+
+
 def format_bytes(b):
     if not b or b <= 0:
         return "0 B"
@@ -129,11 +233,12 @@ def parse_youtube_url(url):
     """
     result = {
         "is_valid": False,
-        "type": "invalid",  # 'single_only' | 'both' | 'playlist_only' | 'invalid'
+        "type": "invalid",  # 'single_only' | 'both' | 'playlist_only' | 'channel' | 'invalid'
         "video_id": None,
         "list_id": None,
         "single_url": None,
         "playlist_url": None,
+        "channel_url": None,
     }
     if not url or not isinstance(url, str):
         return result
@@ -201,6 +306,26 @@ def parse_youtube_url(url):
             url_type = "single_only"
         elif list_id:
             url_type = "playlist_only"
+        elif host != "youtu.be" and path_parts:
+            first = path_parts[0]
+            first_lower = first.lower()
+            channel_base = None
+            if first.startswith("@") and len(first) > 1:
+                channel_base = first
+            elif first_lower in ("channel", "c", "user") and len(path_parts) >= 2:
+                channel_base = f"{first}/{path_parts[1]}"
+
+            if channel_base:
+                channel_url = f"https://www.youtube.com/{channel_base}/playlists"
+                result.update(
+                    {
+                        "is_valid": True,
+                        "type": "channel",
+                        "channel_url": channel_url,
+                    }
+                )
+                return result
+            return result
         else:
             return result
 
@@ -480,6 +605,7 @@ def extract_url():
     data = request.get_json(silent=True) or {}
     raw_url = data.get("url", "").strip()
     allow_playlist = bool(data.get("allow_playlist", False))
+    skip_sample_quality = bool(data.get("skip_sample_quality", False))
 
     if not raw_url:
         return jsonify({"error": "لینک وارد نشده است."}), 400
@@ -489,13 +615,81 @@ def extract_url():
         return (
             jsonify(
                 {
-                    "error": "لینک یوتیوب معتبر نیست! لطفاً لینک صحیح تک‌فیلم یا پلی‌لیست وارد کنید."
+                    "error": "لینک یوتیوب معتبر نیست! لطفاً لینک صحیح تک‌فیلم، پلی‌لیست یا کانال وارد کنید."
                 }
             ),
             400,
         )
 
     url_type = parsed_info["type"]
+
+    if url_type == "channel":
+        target_url = parsed_info["channel_url"]
+        ch_opts = {
+            "extract_flat": "in_playlist",
+            "quiet": True,
+            "no_warnings": True,
+            "ignoreerrors": True,
+        }
+        try:
+            with yt_dlp.YoutubeDL(ch_opts) as ydl:
+                info = ydl.extract_info(target_url, download=False)
+                if not info:
+                    return (
+                        jsonify({"error": "اطلاعاتی از این کانال دریافت نشد."}),
+                        400,
+                    )
+
+                raw_ch_title = info.get("channel") or info.get("uploader") or info.get("title") or "YouTube_Channel"
+                raw_ch_title = re.sub(r"\s*-\s*Playlists\s*$", "", str(raw_ch_title), flags=re.I).strip()
+                channel_title = sanitize_name(raw_ch_title or "YouTube_Channel")
+
+                entries = list(info.get("entries") or [])
+                playlists = []
+                seen_ids = set()
+
+                for idx, entry in enumerate(entries, start=1):
+                    if not entry:
+                        continue
+                    pl_id = entry.get("id")
+                    pl_url = entry.get("url") or (
+                        f"https://www.youtube.com/playlist?list={pl_id}" if pl_id else None
+                    )
+                    if not pl_url or (pl_id and pl_id in seen_ids):
+                        continue
+                    if pl_id:
+                        seen_ids.add(pl_id)
+                    pl_title = sanitize_name(entry.get("title") or f"Playlist {idx}")
+                    playlists.append(
+                        {
+                            "index": len(playlists) + 1,
+                            "id": pl_id or f"pl_{idx}",
+                            "title": pl_title,
+                            "url": pl_url,
+                        }
+                    )
+
+                if not playlists:
+                    return (
+                        jsonify({"error": "هیچ پلی‌لیستی در این کانال پیدا نشد."}),
+                        400,
+                    )
+
+                print(f"[Extract Channel] ({target_url}) Found {len(playlists)} playlists.")
+                return jsonify(
+                    {
+                        "is_channel": True,
+                        "is_playlist": False,
+                        "url_type": "channel",
+                        "resolved_url": target_url,
+                        "channel_title": channel_title,
+                        "playlists": playlists,
+                        "qualities": DEFAULT_QUALITIES,
+                    }
+                )
+        except Exception as e:
+            print(f"[Extract Channel Error] {e}")
+            return jsonify({"error": str(e)}), 500
 
     if url_type == "single_only" and allow_playlist:
         return (
@@ -615,17 +809,26 @@ def extract_url():
                 videos = []
                 entries = list(info.get("entries") or [])
                 used_indices = set()
+                unavailable_count = 0
 
                 for idx, entry in enumerate(entries, start=1):
                     if not entry:
+                        unavailable_count += 1
                         continue
                     vid_id = entry.get("id")
                     vid_title = entry.get("title")
-                    if not vid_id or vid_title in [
-                        "[Private video]",
-                        "[Deleted video]",
-                        "[Unavailable video]",
-                    ]:
+                    availability = (entry.get("availability") or "").lower()
+                    if (
+                        not vid_id
+                        or vid_title
+                        in [
+                            "[Private video]",
+                            "[Deleted video]",
+                            "[Unavailable video]",
+                        ]
+                        or availability in ("private", "needs_auth")
+                    ):
+                        unavailable_count += 1
                         continue
 
                     real_index = int(entry.get("playlist_index") or idx)
@@ -644,34 +847,46 @@ def extract_url():
                         }
                     )
 
+                reported_total = info.get("playlist_count") or 0
+                if (
+                    not list_id.upper().startswith("RD")
+                    and isinstance(reported_total, int)
+                    and reported_total > len(videos)
+                ):
+                    hidden_count = max(unavailable_count, reported_total - len(videos))
+                else:
+                    hidden_count = unavailable_count
+
                 if not videos:
+                    err_msg = (
+                        "همه ویدیوهای این پلی‌لیست مخفی، خصوصی یا غیرقابل دسترس هستند."
+                        if hidden_count > 0
+                        else "هیچ ویدیوی قابل دانلودی در این پلی‌لیست پیدا نشد."
+                    )
                     return (
-                        jsonify(
-                            {
-                                "error": "هیچ ویدیوی قابل دانلودی در این پلی‌لیست پیدا نشد."
-                            }
-                        ),
+                        jsonify({"error": err_msg, "hidden_count": hidden_count}),
                         400,
                     )
 
                 qualities = []
-                try:
-                    sample_opts = {
-                        "extract_flat": False,
-                        "noplaylist": True,
-                        "quiet": True,
-                        "no_warnings": True,
-                    }
-                    with yt_dlp.YoutubeDL(sample_opts) as ydl_sample:
-                        sample_info = ydl_sample.extract_info(
-                            videos[0]["url"], download=False
-                        )
-                        if sample_info:
-                            qualities = extract_available_qualities(sample_info)
-                            for q in qualities:
-                                q["label"] = q["label"].split(" ~ ")[0]
-                except Exception as e:
-                    print(f"[Sample Quality Warning] {e}")
+                if not skip_sample_quality:
+                    try:
+                        sample_opts = {
+                            "extract_flat": False,
+                            "noplaylist": True,
+                            "quiet": True,
+                            "no_warnings": True,
+                        }
+                        with yt_dlp.YoutubeDL(sample_opts) as ydl_sample:
+                            sample_info = ydl_sample.extract_info(
+                                videos[0]["url"], download=False
+                            )
+                            if sample_info:
+                                qualities = extract_available_qualities(sample_info)
+                                for q in qualities:
+                                    q["label"] = q["label"].split(" ~ ")[0]
+                    except Exception as e:
+                        print(f"[Sample Quality Warning] {e}")
 
                 if not qualities:
                     qualities = DEFAULT_QUALITIES
@@ -687,6 +902,7 @@ def extract_url():
                         "playlist_title": playlist_title,
                         "videos": videos,
                         "qualities": qualities,
+                        "hidden_count": hidden_count,
                     }
                 )
 
@@ -728,6 +944,14 @@ def run_yt_dlp_download(
         ydl.download([video_url])
 
 
+def resolve_playlist_folder(playlist_title, channel_title=None):
+    safe_pl = sanitize_name(playlist_title or "Single_Videos")
+    if channel_title and str(channel_title).strip():
+        safe_ch = sanitize_name(str(channel_title).strip())
+        return os.path.join(DOWNLOAD_FOLDER, safe_ch, safe_pl)
+    return os.path.join(DOWNLOAD_FOLDER, safe_pl)
+
+
 def download_worker(item):
     item_id = item.get("item_id")
     video_url = item.get("url")
@@ -735,10 +959,11 @@ def download_worker(item):
     index = int(item.get("index") or 1)
     quality = str(item.get("quality", "720"))
     playlist_title = sanitize_name(item.get("playlist_title") or "Single_Videos")
+    channel_title = item.get("channel_title")
     expected_duration = item.get("duration") or 0
     is_single = bool(item.get("is_single", False))
 
-    playlist_folder = os.path.join(DOWNLOAD_FOLDER, playlist_title)
+    playlist_folder = resolve_playlist_folder(playlist_title, channel_title)
     os.makedirs(playlist_folder, exist_ok=True)
     safe_video_title = sanitize_name(title)
     base_stem = build_base_stem(index, safe_video_title, is_single, quality)
@@ -921,11 +1146,14 @@ def download_worker(item):
         elif abort_act == "pause":
             update_job(active=False, status="paused", message="متوقف شده")
         else:
+            err_code, short_label, detail = classify_download_error(str(e))
             update_job(
                 active=False,
                 status="error",
-                error=str(e),
-                message=f"خطا: {str(e)[:60]}",
+                error=detail,
+                error_code=err_code,
+                status_label=short_label,
+                message=detail,
             )
     finally:
         update_job(active=False)
@@ -990,8 +1218,9 @@ def cleanup_item():
     index = int(data.get("index") or 1)
     is_single = bool(data.get("is_single", False))
     quality = str(data.get("quality", "720"))
-    playlist_title = sanitize_name(data.get("playlist_title") or "Single_Videos")
-    playlist_folder = os.path.join(DOWNLOAD_FOLDER, playlist_title)
+    playlist_folder = resolve_playlist_folder(
+        data.get("playlist_title") or "Single_Videos", data.get("channel_title")
+    )
     safe_video_title = sanitize_name(title)
 
     cleanup_partial_files(playlist_folder, index, is_single, safe_video_title, quality)
