@@ -6,6 +6,10 @@ function sendMsg(msg) {
     return new Promise((resolve) => {
         try {
             const res = browser.runtime.sendMessage(msg, (response) => {
+                if (browser.runtime && browser.runtime.lastError) {
+                    resolve(null);
+                    return;
+                }
                 resolve(response);
             });
             if (res && typeof res.then === 'function') {
@@ -156,13 +160,8 @@ const statusEl = document.getElementById('status');
 const statusDot = document.getElementById('statusDot');
 
 const liveBox = document.getElementById('live-progress-box');
-const progTitle = document.getElementById('prog-title');
-const progPl = document.getElementById('prog-pl');
-const progFill = document.getElementById('prog-fill');
-const progPct = document.getElementById('prog-pct');
-const progSize = document.getElementById('prog-size');
-const progSpeed = document.getElementById('prog-speed');
-const progEta = document.getElementById('prog-eta');
+const activeDownloadsList = document.getElementById('active-downloads-list');
+const maxConcurrentSelect = document.getElementById('maxConcurrentSelect');
 const pauseResumeBtn = document.getElementById('pauseResumeBtn');
 const cancelCurrentBtn = document.getElementById('cancelCurrentBtn');
 const resumeBannerBtn = document.getElementById('resumeBannerBtn');
@@ -249,6 +248,7 @@ function renderUI(state) {
 
     statusEl.textContent = state.statusText;
     extractBtn.disabled = state.isExtracting;
+    allowPlaylistCheckbox.disabled = Boolean(state.isExtracting);
     extractBtn.classList.toggle('loading', Boolean(state.isExtracting));
 
     const isBusy = Boolean(state.isExtracting || state.isDownloading);
@@ -282,17 +282,89 @@ function renderUI(state) {
         state.queue &&
         state.queue.some((i) => ['error', 'cancelled'].includes(i.status));
 
-    if (state.isDownloading && state.currentProgress) {
-        const p = state.currentProgress;
+    if (
+        maxConcurrentSelect &&
+        typeof state.maxConcurrent === 'number' &&
+        document.activeElement !== maxConcurrentSelect
+    ) {
+        maxConcurrentSelect.value = String(state.maxConcurrent);
+    }
+
+    const activeEntries = state.activeProgress
+        ? Object.values(state.activeProgress)
+        : [];
+
+    if (state.isDownloading && activeEntries.length > 0) {
         liveBox.style.display = 'block';
         resumeBannerBtn.style.display = 'none';
-        progTitle.textContent = p.title;
-        progPl.textContent = `پوشه: ${p.playlist} • ${p.message}`;
-        progFill.style.width = `${p.percent}%`;
-        progPct.textContent = `${p.percent}%`;
-        progSize.textContent = `${p.downloaded} / ${p.total}`;
-        progSpeed.textContent = p.speed;
-        progEta.textContent = `ETA: ${p.eta}`;
+        activeDownloadsList.innerHTML = '';
+
+        activeEntries.forEach((p) => {
+            const card = document.createElement('div');
+            card.className = 'active-prog-item';
+
+            const topRow = document.createElement('div');
+            topRow.className = 'active-prog-top';
+
+            const titleEl = document.createElement('div');
+            titleEl.className = 'prog-header';
+            titleEl.textContent = p.title;
+            titleEl.title = p.title;
+
+            const cancelOneBtn = document.createElement('button');
+            cancelOneBtn.className = 'icon-btn del';
+            cancelOneBtn.innerHTML = ICONS.close;
+            cancelOneBtn.title = 'لغو این دانلود';
+            cancelOneBtn.disabled = Boolean(p.isCancelling || state.isCancelling);
+            cancelOneBtn.addEventListener('click', async () => {
+                const s = await sendMsg({
+                    action: 'CANCEL_CURRENT',
+                    item_id: p.item_id,
+                });
+                renderUI(s);
+            });
+
+            topRow.appendChild(titleEl);
+            topRow.appendChild(cancelOneBtn);
+
+            const subEl = document.createElement('div');
+            subEl.className = 'prog-sub';
+            subEl.textContent = `پوشه: ${p.playlist} • ${p.message}`;
+
+            const barBg = document.createElement('div');
+            barBg.className = 'prog-bar-bg';
+            const barFill = document.createElement('div');
+            barFill.className = 'prog-bar-fill';
+            barFill.style.width = `${p.percent || 0}%`;
+            barBg.appendChild(barFill);
+
+            const statsEl = document.createElement('div');
+            statsEl.className = 'prog-stats';
+
+            const pctEl = document.createElement('span');
+            pctEl.className = 'prog-pct';
+            pctEl.textContent = `${p.percent || 0}%`;
+
+            const sizeEl = document.createElement('span');
+            sizeEl.textContent = `${p.downloaded} / ${p.total}`;
+
+            const speedEl = document.createElement('span');
+            speedEl.textContent = p.speed;
+
+            const etaEl = document.createElement('span');
+            etaEl.textContent = `ETA: ${p.eta}`;
+
+            statsEl.appendChild(pctEl);
+            statsEl.appendChild(sizeEl);
+            statsEl.appendChild(speedEl);
+            statsEl.appendChild(etaEl);
+
+            card.appendChild(topRow);
+            card.appendChild(subEl);
+            card.appendChild(barBg);
+            card.appendChild(statsEl);
+            activeDownloadsList.appendChild(card);
+        });
 
         pauseResumeBtn.disabled = Boolean(state.isPaused || state.isCancelling);
         cancelCurrentBtn.disabled = Boolean(state.isCancelling);
@@ -334,6 +406,8 @@ function renderUI(state) {
             extractedPlTitle.textContent = `ویدیوهای پلی‌لیست (${selectedCount} از ${vids.length} انتخاب شده)`;
             selectAllContainer.style.display = 'flex';
             selectAllCheckbox.checked = selectedCount === vids.length;
+            selectAllCheckbox.indeterminate =
+                selectedCount > 0 && selectedCount < vids.length;
         } else {
             extractedPlTitle.textContent = 'مشخصات و نام فایل تک‌فیلم:';
             selectAllContainer.style.display = 'none';
@@ -444,7 +518,10 @@ function renderUI(state) {
                 }
             });
 
-            if (qualitySelect.value !== state.selectedQuality) {
+            if (
+                qualitySelect.value !== state.selectedQuality &&
+                qualities.some((q) => q.value === state.selectedQuality)
+            ) {
                 qualitySelect.value = state.selectedQuality;
             }
         }
@@ -581,16 +658,20 @@ function renderUI(state) {
 document.addEventListener('DOMContentLoaded', async () => {
     const state = await sendMsg({ action: 'GET_STATE' });
 
-    const tabs = await queryActiveTabs();
-    if (tabs[0] && tabs[0].url) {
-        const parsedTab = analyzeYoutubeUrl(tabs[0].url);
-        if (parsedTab.isValid) {
-            urlInput.value = tabs[0].url;
+    let filledFromTab = false;
+    if (!state || !state.isExtracting) {
+        const tabs = await queryActiveTabs();
+        if (tabs[0] && tabs[0].url) {
+            const parsedTab = analyzeYoutubeUrl(tabs[0].url);
+            if (parsedTab.isValid) {
+                urlInput.value = tabs[0].url;
+                filledFromTab = true;
+            }
         }
     }
 
     renderUI(state);
-    if (urlInput.value.trim()) {
+    if (filledFromTab && urlInput.value.trim()) {
         updateLinkBadgeAndToggle(urlInput.value, true);
     }
 });
@@ -714,6 +795,16 @@ extractBtn.addEventListener('click', async () => {
     });
     renderUI(state);
 });
+
+if (maxConcurrentSelect) {
+    maxConcurrentSelect.addEventListener('change', async () => {
+        const state = await sendMsg({
+            action: 'SET_MAX_CONCURRENT',
+            maxConcurrent: Number(maxConcurrentSelect.value),
+        });
+        renderUI(state);
+    });
+}
 
 qualitySelect.addEventListener('change', async () => {
     const state = await sendMsg({

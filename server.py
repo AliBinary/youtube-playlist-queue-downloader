@@ -11,9 +11,6 @@ import time
 app = Flask(__name__)
 CORS(app)
 
-
-import os
-
 # شناسایی خودکار پوشه Downloads در ویندوز یا سایر سیستم‌عامل‌ها
 user_home = os.path.expanduser("~")
 DOWNLOAD_FOLDER = os.path.join(user_home, "Downloads", "YouTube_Downloads")
@@ -29,20 +26,38 @@ class DownloadAbortException(Exception):
     pass
 
 
-current_job = {
-    "active": False,
-    "item_id": None,
-    "status": "idle",
-    "percent": 0.0,
-    "downloaded": "0 B",
-    "total": "0 B",
-    "speed": "0 B/s",
-    "eta": "--:--",
-    "message": "",
-    "error": None,
-    "abort_action": None,
-}
-job_lock = threading.Lock()
+jobs = {}
+jobs_lock = threading.Lock()
+
+
+def make_job_state(item_id):
+    return {
+        "active": True,
+        "item_id": item_id,
+        "status": "checking",
+        "percent": 0.0,
+        "downloaded": "0 B",
+        "total": "...",
+        "speed": "0 B/s",
+        "eta": "--:--",
+        "message": "در حال بررسی پوشه...",
+        "error": None,
+        "abort_action": None,
+        "updated_at": time.time(),
+    }
+
+
+def prune_finished_jobs():
+    if len(jobs) <= 50:
+        return
+    cutoff = time.time() - 120
+    stale_ids = [
+        jid
+        for jid, j in jobs.items()
+        if not j.get("active") and j.get("updated_at", 0) < cutoff
+    ]
+    for jid in stale_ids:
+        del jobs[jid]
 
 DEFAULT_QUALITIES = [
     {"value": "1080", "label": "1080p (Full HD)"},
@@ -328,6 +343,23 @@ def is_temp_download_file(fname):
     return False
 
 
+def is_matching_stem_file(fname, base_stem):
+    prefix = f"{base_stem}.".lower()
+    lower = fname.lower()
+    if not lower.startswith(prefix):
+        return False
+    rest = lower[len(base_stem) :]
+    if rest.count(".") == 1:
+        return True
+    return bool(
+        re.match(
+            r"^(\.f\d+|\.temp)?(\.[a-z0-9]{1,6})?(\.part(-frag\d+)?|\.ytdl|\.temp)$",
+            rest,
+        )
+        or re.match(r"^\.(f\d+|temp)\.[a-z0-9]{1,6}$", rest)
+    )
+
+
 def cleanup_partial_files(
     playlist_folder,
     index,
@@ -340,10 +372,10 @@ def cleanup_partial_files(
         return
 
     base_stem = build_base_stem(index, safe_title, is_single, quality)
-    target_prefix = f"{base_stem}.".lower()
 
     for attempt in range(3):
-        time.sleep(0.25)
+        if attempt > 0:
+            time.sleep(0.25)
         pending_retry = False
         try:
             filenames = os.listdir(playlist_folder)
@@ -351,7 +383,7 @@ def cleanup_partial_files(
             break
 
         for fname in filenames:
-            if fname.lower().startswith(target_prefix):
+            if is_matching_stem_file(fname, base_stem):
                 fpath = os.path.join(playlist_folder, fname)
                 is_temp = is_temp_download_file(fname)
                 try:
@@ -697,9 +729,10 @@ def run_yt_dlp_download(
 
 
 def download_worker(item):
+    item_id = item.get("item_id")
     video_url = item.get("url")
     title = item.get("title", "Video")
-    index = int(item.get("index", 1))
+    index = int(item.get("index") or 1)
     quality = str(item.get("quality", "720"))
     playlist_title = sanitize_name(item.get("playlist_title") or "Single_Videos")
     expected_duration = item.get("duration") or 0
@@ -710,23 +743,35 @@ def download_worker(item):
     safe_video_title = sanitize_name(title)
     base_stem = build_base_stem(index, safe_video_title, is_single, quality)
 
+    def update_job(**kwargs):
+        with jobs_lock:
+            job = jobs.get(item_id)
+            if job is not None:
+                job.update(kwargs)
+                job["updated_at"] = time.time()
+
+    def get_abort_action():
+        with jobs_lock:
+            job = jobs.get(item_id)
+            return job.get("abort_action") if job else None
+
     try:
         exists, existing_file = check_already_downloaded(
             playlist_folder, index, title, expected_duration, is_single, quality
         )
         if exists:
-            with job_lock:
-                current_job.update(
-                    {
-                        "active": False,
-                        "status": "skipped",
-                        "percent": 100.0,
-                        "message": f"از قبل موجود است ({existing_file})",
-                    }
-                )
+            update_job(
+                active=False,
+                status="skipped",
+                percent=100.0,
+                message=f"از قبل موجود است ({existing_file})",
+            )
             return
 
         if not expected_duration:
+            abort_act = get_abort_action()
+            if abort_act:
+                raise DownloadAbortException(abort_act)
             try:
                 with yt_dlp.YoutubeDL(
                     {"quiet": True, "no_warnings": True, "noplaylist": True}
@@ -743,27 +788,24 @@ def download_worker(item):
                             quality,
                         )
                         if exists:
-                            with job_lock:
-                                current_job.update(
-                                    {
-                                        "active": False,
-                                        "status": "skipped",
-                                        "percent": 100.0,
-                                        "message": f"از قبل موجود است ({existing_file})",
-                                    }
-                                )
+                            update_job(
+                                active=False,
+                                status="skipped",
+                                percent=100.0,
+                                message=f"از قبل موجود است ({existing_file})",
+                            )
                             return
             except Exception:
                 pass
 
-        with job_lock:
-            if current_job["abort_action"]:
-                raise DownloadAbortException(current_job["abort_action"])
+        abort_act = get_abort_action()
+        if abort_act:
+            raise DownloadAbortException(abort_act)
 
         def progress_hook(d):
-            with job_lock:
-                if current_job["abort_action"]:
-                    raise DownloadAbortException(current_job["abort_action"])
+            abort_act_inner = get_abort_action()
+            if abort_act_inner:
+                raise DownloadAbortException(abort_act_inner)
 
             if d["status"] == "downloading":
                 total_bytes = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
@@ -781,34 +823,28 @@ def download_worker(item):
                 speed_str = strip_ansi(d.get("_speed_str", "0 B/s"))
                 eta_str = strip_ansi(d.get("_eta_str", "--:--"))
 
-                with job_lock:
-                    current_job.update(
-                        {
-                            "status": "downloading",
-                            "percent": round(pct, 1),
-                            "downloaded": format_bytes(downloaded_bytes),
-                            "total": (
-                                format_bytes(total_bytes)
-                                if total_bytes > 0
-                                else "نامشخص"
-                            ),
-                            "speed": speed_str,
-                            "eta": eta_str,
-                            "message": "در حال دانلود...",
-                        }
-                    )
+                update_job(
+                    status="downloading",
+                    percent=round(pct, 1),
+                    downloaded=format_bytes(downloaded_bytes),
+                    total=(
+                        format_bytes(total_bytes) if total_bytes > 0 else "نامشخص"
+                    ),
+                    speed=speed_str,
+                    eta=eta_str,
+                    message="در حال دانلود...",
+                )
             elif d["status"] == "finished":
-                with job_lock:
-                    current_job.update(
-                        {
-                            "status": "merging",
-                            "percent": 100.0,
-                            "eta": "00:00",
-                            "message": "در حال نهایی‌سازی فایل...",
-                        }
-                    )
+                update_job(
+                    status="merging",
+                    percent=100.0,
+                    eta="00:00",
+                    message="در حال نهایی‌سازی فایل...",
+                )
 
-        output_template = os.path.join(playlist_folder, f"{base_stem}.%(ext)s")
+        safe_tmpl_folder = playlist_folder.replace("%", "%%")
+        safe_tmpl_stem = base_stem.replace("%", "%%")
+        output_template = os.path.join(safe_tmpl_folder, f"{safe_tmpl_stem}.%(ext)s")
 
         try:
             run_yt_dlp_download(
@@ -818,15 +854,13 @@ def download_worker(item):
             raise
         except Exception as first_err:
             print(f"[Resume Failed] Retrying from scratch: {first_err}")
-            with job_lock:
-                if current_job["abort_action"]:
-                    raise DownloadAbortException(current_job["abort_action"])
-                current_job.update(
-                    {
-                        "percent": 0.0,
-                        "message": "پاک‌سازی فایل ناقص قبلی و شروع مجدد...",
-                    }
-                )
+            abort_act = get_abort_action()
+            if abort_act:
+                raise DownloadAbortException(abort_act)
+            update_job(
+                percent=0.0,
+                message="پاک‌سازی فایل ناقص قبلی و شروع مجدد...",
+            )
             cleanup_partial_files(
                 playlist_folder, index, is_single, safe_video_title, quality
             )
@@ -834,18 +868,15 @@ def download_worker(item):
                 video_url, output_template, quality, progress_hook, allow_resume=False
             )
 
-        with job_lock:
-            if current_job["abort_action"] == "cancel":
-                raise DownloadAbortException("cancel")
+        if get_abort_action() == "cancel":
+            raise DownloadAbortException("cancel")
 
-            current_job.update(
-                {
-                    "active": False,
-                    "status": "completed",
-                    "percent": 100.0,
-                    "message": "تکمیل شد ✓",
-                }
-            )
+        update_job(
+            active=False,
+            status="completed",
+            percent=100.0,
+            message="تکمیل شد ✓",
+        )
 
     except DownloadAbortException as abort_err:
         action_type = str(abort_err)
@@ -858,31 +889,24 @@ def download_worker(item):
                 quality,
                 remove_all_matching=True,
             )
-            with job_lock:
-                current_job.update(
-                    {
-                        "active": False,
-                        "status": "cancelled",
-                        "speed": "0 B/s",
-                        "eta": "--:--",
-                        "message": "لغو شد ✕",
-                    }
-                )
+            update_job(
+                active=False,
+                status="cancelled",
+                speed="0 B/s",
+                eta="--:--",
+                message="لغو شد ✕",
+            )
         else:
-            with job_lock:
-                current_job.update(
-                    {
-                        "active": False,
-                        "status": "paused",
-                        "speed": "0 B/s",
-                        "eta": "--:--",
-                        "message": "متوقف شده (قابلیت ادامه)",
-                    }
-                )
+            update_job(
+                active=False,
+                status="paused",
+                speed="0 B/s",
+                eta="--:--",
+                message="متوقف شده (قابلیت ادامه)",
+            )
 
     except Exception as e:
-        with job_lock:
-            abort_act = current_job.get("abort_action")
+        abort_act = get_abort_action()
 
         if abort_act == "cancel":
             cleanup_partial_files(
@@ -893,75 +917,69 @@ def download_worker(item):
                 quality,
                 remove_all_matching=True,
             )
-            with job_lock:
-                current_job.update(
-                    {"active": False, "status": "cancelled", "message": "لغو شد ✕"}
-                )
+            update_job(active=False, status="cancelled", message="لغو شد ✕")
         elif abort_act == "pause":
-            with job_lock:
-                current_job.update(
-                    {"active": False, "status": "paused", "message": "متوقف شده"}
-                )
+            update_job(active=False, status="paused", message="متوقف شده")
         else:
-            with job_lock:
-                current_job.update(
-                    {
-                        "active": False,
-                        "status": "error",
-                        "error": str(e),
-                        "message": f"خطا: {str(e)[:60]}",
-                    }
-                )
+            update_job(
+                active=False,
+                status="error",
+                error=str(e),
+                message=f"خطا: {str(e)[:60]}",
+            )
     finally:
-        with job_lock:
-            current_job["active"] = False
+        update_job(active=False)
 
 
 @app.route("/start_download", methods=["POST"])
 def start_download():
     data = request.get_json(silent=True) or {}
-    with job_lock:
-        if current_job["active"]:
+    item_id = data.get("item_id")
+    if not item_id:
+        return jsonify({"started": False, "error": "Missing item_id"}), 400
+
+    with jobs_lock:
+        prune_finished_jobs()
+        existing = jobs.get(item_id)
+        if existing and existing.get("active"):
             return (
                 jsonify(
                     {
                         "started": False,
-                        "error": "Busy",
-                        "active_item_id": current_job.get("item_id"),
+                        "error": "AlreadyActive",
+                        "active_item_id": item_id,
                     }
                 ),
                 409,
             )
 
-        current_job.update(
-            {
-                "active": True,
-                "item_id": data.get("item_id"),
-                "status": "checking",
-                "percent": 0.0,
-                "downloaded": "0 B",
-                "total": "...",
-                "speed": "0 B/s",
-                "eta": "--:--",
-                "message": "در حال بررسی پوشه...",
-                "error": None,
-                "abort_action": None,
-            }
-        )
+        jobs[item_id] = make_job_state(item_id)
 
     thread = threading.Thread(target=download_worker, args=(data,), daemon=True)
     thread.start()
-    return jsonify({"started": True})
+    return jsonify({"started": True, "item_id": item_id})
 
 
 @app.route("/control", methods=["POST"])
 def control_download():
     data = request.get_json(silent=True) or {}
     action = data.get("action")
-    with job_lock:
-        if current_job["active"]:
-            current_job["abort_action"] = action
-            return jsonify({"success": True, "action": action})
+    item_id = data.get("item_id")
+    affected = 0
+    with jobs_lock:
+        if item_id:
+            job = jobs.get(item_id)
+            if job and job.get("active"):
+                job["abort_action"] = action
+                affected = 1
+        else:
+            for job in jobs.values():
+                if job.get("active"):
+                    job["abort_action"] = action
+                    affected += 1
+
+    if affected > 0:
+        return jsonify({"success": True, "action": action, "affected": affected})
     return jsonify({"success": False, "message": "دانلود فعالی وجود ندارد."})
 
 
@@ -969,7 +987,7 @@ def control_download():
 def cleanup_item():
     data = request.get_json(silent=True) or {}
     title = data.get("title", "Video")
-    index = int(data.get("index", 1))
+    index = int(data.get("index") or 1)
     is_single = bool(data.get("is_single", False))
     quality = str(data.get("quality", "720"))
     playlist_title = sanitize_name(data.get("playlist_title") or "Single_Videos")
@@ -982,8 +1000,12 @@ def cleanup_item():
 
 @app.route("/progress", methods=["GET"])
 def get_progress():
-    with job_lock:
-        return jsonify(current_job)
+    item_id = request.args.get("item_id")
+    with jobs_lock:
+        if item_id:
+            job = jobs.get(item_id)
+            return jsonify(dict(job) if job else {"active": False, "status": "idle"})
+        return jsonify({"jobs": {jid: dict(j) for jid, j in jobs.items()}})
 
 
 if __name__ == "__main__":

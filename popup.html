@@ -485,13 +485,71 @@
                 border-radius: 5px;
                 border: 1px solid var(--border-color);
             }
-            #prog-pct {
+            #prog-pct,
+            .prog-pct {
                 color: #fca5a5;
                 border-color: rgba(239, 68, 68, 0.3);
             }
             .control-btns {
                 display: flex;
                 gap: 7px;
+            }
+            .concurrency-bar {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 8px;
+                margin-bottom: 10px;
+                padding: 6px 10px;
+                background: rgba(30, 41, 59, 0.65);
+                border: 1px solid var(--border-color);
+                border-radius: 8px;
+                font-size: 10.5px;
+                color: #cbd5e1;
+            }
+            .concurrency-bar select {
+                flex: 0 0 auto;
+                width: auto;
+                min-width: 120px;
+                padding: 4px 8px;
+                font-size: 10.5px;
+            }
+            #active-downloads-list {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                margin-bottom: 9px;
+                max-height: 240px;
+                overflow-y: auto;
+            }
+            .active-prog-item {
+                background: rgba(15, 23, 42, 0.72);
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 9px;
+                padding: 8px 9px;
+            }
+            .active-prog-top {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 6px;
+                margin-bottom: 3px;
+            }
+            .active-prog-top .prog-header {
+                margin-bottom: 0;
+                flex: 1;
+                min-width: 0;
+            }
+            .active-prog-item .prog-sub {
+                margin-bottom: 6px;
+            }
+            .active-prog-item .prog-bar-bg {
+                height: 8px;
+                margin-bottom: 6px;
+            }
+            .active-prog-item .prog-stats {
+                margin-bottom: 0;
+                font-size: 9.5px;
             }
 
             #selection-section {
@@ -900,6 +958,17 @@
             </span>
         </label>
 
+        <div class="concurrency-bar">
+            <span>حداکثر دانلود همزمان:</span>
+            <select id="maxConcurrentSelect">
+                <option value="1">1 (تکی)</option>
+                <option value="2" selected>2 همزمان</option>
+                <option value="3">3 همزمان</option>
+                <option value="4">4 همزمان</option>
+                <option value="5">5 همزمان</option>
+            </select>
+        </div>
+
         <button id="extractBtn">
             <span class="spinner"></span>
             <svg
@@ -925,17 +994,7 @@
         </div>
 
         <div id="live-progress-box">
-            <div class="prog-header" id="prog-title">در حال دانلود...</div>
-            <div class="prog-sub" id="prog-pl">پوشه: -</div>
-            <div class="prog-bar-bg">
-                <div class="prog-bar-fill" id="prog-fill"></div>
-            </div>
-            <div class="prog-stats">
-                <span id="prog-pct">0%</span>
-                <span id="prog-size">0 MB / 0 MB</span>
-                <span id="prog-speed">0 KB/s</span>
-                <span id="prog-eta">ETA: --:--</span>
-            </div>
+            <div id="active-downloads-list"></div>
             <div class="control-btns">
                 <button id="pauseResumeBtn" class="btn-amber">
                     <svg
@@ -961,7 +1020,7 @@
                     >
                         <path d="M18 6 6 18M6 6l12 12" />
                     </svg>
-                    <span>لغو این ویدیو</span>
+                    <span>لغو فعال‌ها</span>
                 </button>
             </div>
         </div>

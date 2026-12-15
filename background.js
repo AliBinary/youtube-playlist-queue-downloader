@@ -24,7 +24,8 @@ let state = {
     statusText: 'آماده به کار',
     statusError: false,
     selectedQuality: '720',
-    currentProgress: null,
+    maxConcurrent: 2,
+    activeProgress: {},
 };
 
 let extractRequestId = 0;
@@ -156,6 +157,14 @@ const initPromise = getStorageState().then((res) => {
         state.isExtracting = false;
         state.isCancelling = false;
         state.statusError = false;
+        state.activeProgress = {};
+        if (
+            typeof state.maxConcurrent !== 'number' ||
+            state.maxConcurrent < 1 ||
+            state.maxConcurrent > 5
+        ) {
+            state.maxConcurrent = 2;
+        }
         if (typeof state.allowPlaylist !== 'boolean') {
             state.allowPlaylist = false;
         }
@@ -169,6 +178,7 @@ const initPromise = getStorageState().then((res) => {
         if (state.isDownloading) {
             state.isDownloading = false;
             state.isPaused = true;
+            state.currentProgress = null;
             state.queue.forEach((item) => {
                 if (
                     ['downloading', 'checking', 'merging'].includes(item.status)
@@ -190,10 +200,17 @@ function saveState(broadcast = true) {
     } catch (e) {}
     if (broadcast) {
         try {
-            const p = browser.runtime.sendMessage({
-                action: 'STATE_UPDATED',
-                state,
-            });
+            const p = browser.runtime.sendMessage(
+                {
+                    action: 'STATE_UPDATED',
+                    state,
+                },
+                () => {
+                    if (browser.runtime && browser.runtime.lastError) {
+                        // Ignore when popup is closed
+                    }
+                },
+            );
             if (p && typeof p.catch === 'function') {
                 p.catch(() => {});
             }
@@ -221,6 +238,12 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse(state);
         } else if (message.action === 'SET_SELECTED_QUALITY') {
             state.selectedQuality = message.quality;
+            saveState();
+            sendResponse(state);
+        } else if (message.action === 'SET_MAX_CONCURRENT') {
+            const val = parseInt(message.maxConcurrent, 10);
+            state.maxConcurrent =
+                Number.isFinite(val) && val >= 1 && val <= 5 ? val : 2;
             saveState();
             sendResponse(state);
         } else if (message.action === 'TOGGLE_VIDEO_SELECT') {
@@ -267,7 +290,7 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
             resumeQueue();
             sendResponse(state);
         } else if (message.action === 'CANCEL_CURRENT') {
-            cancelCurrentDownload();
+            cancelCurrentDownload(message.item_id || null);
             sendResponse(state);
         } else if (message.action === 'RETRY_ITEM') {
             retryQueueItem(message.item_id);
@@ -287,6 +310,9 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     item.status,
                 ),
             );
+            if (state.queue.length === 0) {
+                state.isPaused = false;
+            }
             if (!state.isDownloading) {
                 state.statusError = false;
                 state.statusText = 'موارد تکمیل و لغو شده از لیست پاک شدند.';
@@ -311,7 +337,7 @@ async function clearAllQueue() {
     state.isDownloading = false;
     state.isPaused = false;
     state.isCancelling = false;
-    state.currentProgress = null;
+    state.activeProgress = {};
     state.statusError = false;
     state.statusText = 'کل صف دانلود پاک و صفر شد.';
     saveState();
@@ -397,18 +423,50 @@ function resumeQueue() {
     }
 }
 
-async function cancelCurrentDownload() {
-    state.isCancelling = true;
+async function cancelCurrentDownload(itemId = null) {
     state.statusError = false;
-    state.statusText = 'در حال لغو ویدیوی فعلی و پاک‌سازی فایل موقت...';
-    saveState();
-    try {
-        await fetch(`${SERVER_URL}/control`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'cancel' }),
+    if (itemId) {
+        const item = state.queue.find((i) => i.item_id === itemId);
+        if (item) {
+            item.isCancelling = true;
+        }
+        if (state.activeProgress && state.activeProgress[itemId]) {
+            state.activeProgress[itemId].isCancelling = true;
+            state.activeProgress[itemId].message =
+                'در حال لغو و پاک‌سازی فایل موقت...';
+        }
+        state.statusText = 'در حال لغو ویدیوی انتخابی و پاک‌سازی فایل موقت...';
+        saveState();
+        try {
+            await fetch(`${SERVER_URL}/control`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'cancel', item_id: itemId }),
+            });
+        } catch (e) {}
+    } else {
+        state.isCancelling = true;
+        state.queue.forEach((item) => {
+            if (['checking', 'downloading', 'merging'].includes(item.status)) {
+                item.isCancelling = true;
+            }
         });
-    } catch (e) {}
+        if (state.activeProgress) {
+            Object.values(state.activeProgress).forEach((p) => {
+                p.isCancelling = true;
+                p.message = 'در حال لغو و پاک‌سازی فایل موقت...';
+            });
+        }
+        state.statusText = 'در حال لغو دانلودهای فعلی و پاک‌سازی فایل موقت...';
+        saveState();
+        try {
+            await fetch(`${SERVER_URL}/control`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'cancel' }),
+            });
+        } catch (e) {}
+    }
 }
 
 async function removeQueueItem(itemId) {
@@ -418,7 +476,7 @@ async function removeQueueItem(itemId) {
     const item = state.queue[idx];
     if (['checking', 'downloading', 'merging'].includes(item.status)) {
         item.removedByUser = true;
-        await cancelCurrentDownload();
+        await cancelCurrentDownload(itemId);
     } else {
         state.queue.splice(idx, 1);
         saveState();
@@ -511,7 +569,7 @@ async function extractUrl(url, allowPlaylist) {
                 allow_playlist: state.allowPlaylist,
             }),
         });
-        const data = await response.json();
+        const data = await response.json().catch(() => ({}));
 
         if (currentReqId !== extractRequestId) return;
 
@@ -633,154 +691,260 @@ function enqueueSelectedVideos(quality) {
     }
 }
 
+async function startItemOnServer(item, myToken) {
+    const prefixTitle = item.is_single
+        ? item.title
+        : `${item.index}. ${item.title}`;
+    item.status = 'checking';
+    item.statusLabel = 'بررسی فایل...';
+    item.isCancelling = false;
+    state.activeProgress[item.item_id] = {
+        item_id: item.item_id,
+        title: prefixTitle,
+        playlist: item.playlist_title,
+        percent: item.lastPercent || 0,
+        downloaded: '0 B',
+        total: '...',
+        speed: '0 B/s',
+        eta: '--:--',
+        message: 'در حال آماده‌سازی...',
+        isCancelling: false,
+    };
+    saveState();
+
+    let startRes = null;
+    let alreadyActiveOnServer = false;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+        if (
+            myToken !== queueLoopToken ||
+            state.isPaused ||
+            item.removedByUser
+        ) {
+            break;
+        }
+        startRes = await fetch(`${SERVER_URL}/start_download`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(item),
+        });
+        if (startRes.status === 409) {
+            const errBody = await startRes.json().catch(() => ({}));
+            if (errBody.active_item_id === item.item_id) {
+                alreadyActiveOnServer = true;
+                break;
+            }
+            await sleep(800);
+        } else {
+            break;
+        }
+    }
+
+    if (myToken !== queueLoopToken) return false;
+
+    if (item.removedByUser) {
+        delete state.activeProgress[item.item_id];
+        state.queue = state.queue.filter((q) => q.item_id !== item.item_id);
+        saveState();
+        return false;
+    }
+
+    if ((!startRes || !startRes.ok) && !alreadyActiveOnServer) {
+        delete state.activeProgress[item.item_id];
+        if (state.isPaused) {
+            item.status = 'waiting';
+            item.statusLabel = 'متوقف شده';
+        } else {
+            item.status = 'error';
+            item.statusLabel = 'خطای سرور ✗';
+        }
+        saveState();
+        return false;
+    }
+
+    return true;
+}
+
 async function processQueueLoop() {
     if (state.isDownloading) return;
     const myToken = ++queueLoopToken;
     state.isDownloading = true;
     state.isCancelling = false;
     state.statusError = false;
+    if (!state.activeProgress || typeof state.activeProgress !== 'object') {
+        state.activeProgress = {};
+    }
     let connectionLost = false;
+    const mismatchCounts = {};
+    const ACTIVE_STATUSES = ['checking', 'downloading', 'merging'];
     saveState();
 
     while (myToken === queueLoopToken) {
-        if (state.isPaused || state.queue.length === 0) break;
+        if (state.queue.length === 0) break;
 
-        const nextItem = state.queue.find((item) => item.status === 'waiting');
-        if (!nextItem) break;
+        if (!state.isPaused) {
+            const limit = Math.max(
+                1,
+                Math.min(5, Number(state.maxConcurrent) || 2),
+            );
+            let activeCount = state.queue.filter((i) =>
+                ACTIVE_STATUSES.includes(i.status),
+            ).length;
 
-        const prefixTitle = nextItem.is_single
-            ? nextItem.title
-            : `${nextItem.index}. ${nextItem.title}`;
-        nextItem.status = 'checking';
-        nextItem.statusLabel = 'بررسی فایل...';
-        state.isCancelling = false;
+            while (activeCount < limit && !state.isPaused) {
+                const nextItem = state.queue.find(
+                    (item) => item.status === 'waiting',
+                );
+                if (!nextItem) break;
+                activeCount++;
+                try {
+                    await startItemOnServer(nextItem, myToken);
+                } catch (e) {
+                    if (myToken !== queueLoopToken) return;
+                    delete state.activeProgress[nextItem.item_id];
+                    if (nextItem.removedByUser) {
+                        state.queue = state.queue.filter(
+                            (q) => q.item_id !== nextItem.item_id,
+                        );
+                    } else {
+                        nextItem.status = 'error';
+                        nextItem.statusLabel = 'قطع ارتباط ✗';
+                        connectionLost = true;
+                    }
+                    saveState();
+                    break;
+                }
+                if (myToken !== queueLoopToken) return;
+            }
+        }
+
+        if (connectionLost || myToken !== queueLoopToken) break;
+
+        const activeItems = state.queue.filter((i) =>
+            ACTIVE_STATUSES.includes(i.status),
+        );
+        if (activeItems.length === 0) {
+            if (
+                state.isPaused ||
+                !state.queue.some((i) => i.status === 'waiting')
+            ) {
+                break;
+            }
+            continue;
+        }
+
+        if (activeItems.length === 1) {
+            const single = activeItems[0];
+            const prefixTitle = single.is_single
+                ? single.title
+                : `${single.index}. ${single.title}`;
+            state.statusText = `در حال دانلود: ${prefixTitle}`;
+        } else {
+            state.statusText = `در حال دانلود همزمان (${activeItems.length} ویدیو)...`;
+        }
         state.statusError = false;
-        state.statusText = `در حال دانلود: ${prefixTitle}`;
-        state.currentProgress = {
-            item_id: nextItem.item_id,
-            title: prefixTitle,
-            playlist: nextItem.playlist_title,
-            percent: nextItem.lastPercent || 0,
-            downloaded: '0 B',
-            total: '...',
-            speed: '0 B/s',
-            eta: '--:--',
-            message: 'در حال آماده‌سازی...',
-        };
         saveState();
 
+        await sleep(800);
+        if (myToken !== queueLoopToken || state.queue.length === 0) {
+            break;
+        }
+
         try {
-            let startRes = null;
-            let alreadyActiveOnServer = false;
+            const progRes = await fetch(`${SERVER_URL}/progress`);
+            const progData = await progRes.json();
+            const jobsMap = progData.jobs || {};
 
-            for (let attempt = 0; attempt < 5; attempt++) {
-                startRes = await fetch(`${SERVER_URL}/start_download`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(nextItem),
-                });
-                if (startRes.status === 409) {
-                    const errBody = await startRes.json().catch(() => ({}));
-                    if (errBody.active_item_id === nextItem.item_id) {
-                        alreadyActiveOnServer = true;
-                        break;
-                    }
-                    await sleep(1000);
-                } else {
-                    break;
-                }
-            }
-
-            if (myToken !== queueLoopToken) return;
-
-            if ((!startRes || !startRes.ok) && !alreadyActiveOnServer) {
-                nextItem.status = 'error';
-                nextItem.statusLabel = 'خطای سرور ✗';
-                saveState();
-                continue;
-            }
-
-            let finished = false;
-            let mismatchCount = 0;
-
-            while (!finished && myToken === queueLoopToken) {
-                await sleep(800);
-                if (myToken !== queueLoopToken || state.queue.length === 0) {
-                    finished = true;
-                    break;
-                }
-
-                const progRes = await fetch(`${SERVER_URL}/progress`);
-                const prog = await progRes.json();
-
-                if (prog.item_id !== nextItem.item_id) {
-                    mismatchCount++;
-                    if (!prog.active || mismatchCount > 5) {
-                        nextItem.status = 'error';
-                        nextItem.statusLabel = 'ریست سرور ✗';
-                        finished = true;
-                        saveState();
-                        break;
+            for (const item of activeItems) {
+                const prog = jobsMap[item.item_id];
+                if (!prog) {
+                    mismatchCounts[item.item_id] =
+                        (mismatchCounts[item.item_id] || 0) + 1;
+                    if (mismatchCounts[item.item_id] > 5) {
+                        delete state.activeProgress[item.item_id];
+                        if (item.removedByUser) {
+                            state.queue = state.queue.filter(
+                                (q) => q.item_id !== item.item_id,
+                            );
+                        } else {
+                            item.status = 'error';
+                            item.statusLabel = 'ریست سرور ✗';
+                        }
                     }
                     continue;
                 }
-                mismatchCount = 0;
+                mismatchCounts[item.item_id] = 0;
 
-                state.currentProgress = {
-                    item_id: nextItem.item_id,
+                const prefixTitle = item.is_single
+                    ? item.title
+                    : `${item.index}. ${item.title}`;
+
+                state.activeProgress[item.item_id] = {
+                    item_id: item.item_id,
                     title: prefixTitle,
-                    playlist: nextItem.playlist_title,
+                    playlist: item.playlist_title,
                     percent: prog.percent || 0,
                     downloaded: prog.downloaded || '0 B',
                     total: prog.total || '...',
                     speed: prog.speed || '0 B/s',
                     eta: prog.eta || '--:--',
                     message: prog.message || '',
+                    isCancelling: Boolean(item.isCancelling),
                 };
 
                 if (prog.status === 'downloading') {
-                    nextItem.status = 'downloading';
-                    nextItem.lastPercent = prog.percent;
-                    nextItem.statusLabel = `${prog.percent}%`;
+                    item.status = 'downloading';
+                    item.lastPercent = prog.percent;
+                    item.statusLabel = `${prog.percent}%`;
                 } else if (prog.status === 'merging') {
-                    nextItem.status = 'merging';
-                    nextItem.statusLabel = 'نهایی‌سازی...';
+                    item.status = 'merging';
+                    item.statusLabel = 'نهایی‌سازی...';
                 }
 
                 if (!prog.active) {
-                    finished = true;
-                    state.isCancelling = false;
+                    delete state.activeProgress[item.item_id];
+                    delete mismatchCounts[item.item_id];
+                    item.isCancelling = false;
 
-                    if (nextItem.removedByUser) {
+                    if (item.removedByUser) {
                         state.queue = state.queue.filter(
-                            (q) => q.item_id !== nextItem.item_id,
+                            (q) => q.item_id !== item.item_id,
                         );
                     } else if (prog.status === 'completed') {
-                        nextItem.status = 'done';
-                        nextItem.statusLabel = 'تکمیل شد ✓';
+                        item.status = 'done';
+                        item.statusLabel = 'تکمیل شد ✓';
                     } else if (prog.status === 'skipped') {
-                        nextItem.status = 'skipped';
-                        nextItem.statusLabel = 'از قبل موجود ✓';
+                        item.status = 'skipped';
+                        item.statusLabel = 'از قبل موجود ✓';
                     } else if (prog.status === 'paused') {
-                        nextItem.status = 'waiting';
-                        nextItem.statusLabel = `متوقف (${prog.percent || 0}%)`;
+                        item.status = 'waiting';
+                        item.statusLabel = `متوقف (${prog.percent || 0}%)`;
                         state.isPaused = true;
                     } else if (prog.status === 'cancelled') {
-                        nextItem.status = 'cancelled';
-                        nextItem.statusLabel = 'لغو شد ✕';
+                        item.status = 'cancelled';
+                        item.statusLabel = 'لغو شد ✕';
                     } else {
-                        nextItem.status = 'error';
-                        nextItem.statusLabel = 'خطا ✗';
-                        nextItem.errorDetail = prog.error || prog.message;
+                        item.status = 'error';
+                        item.statusLabel = 'خطا ✗';
+                        item.errorDetail = prog.error || prog.message;
                     }
                 }
-                saveState();
             }
+            saveState();
         } catch (e) {
             if (myToken !== queueLoopToken) return;
-            nextItem.status = 'error';
-            nextItem.statusLabel = 'قطع ارتباط ✗';
-            connectionLost = true;
+            for (const item of activeItems) {
+                delete state.activeProgress[item.item_id];
+                if (item.removedByUser) {
+                    state.queue = state.queue.filter(
+                        (q) => q.item_id !== item.item_id,
+                    );
+                } else {
+                    item.status = 'error';
+                    item.statusLabel = 'قطع ارتباط ✗';
+                    connectionLost = true;
+                }
+            }
             saveState();
             break;
         }
@@ -790,7 +954,7 @@ async function processQueueLoop() {
 
     state.isDownloading = false;
     state.isCancelling = false;
-    state.currentProgress = null;
+    state.activeProgress = {};
 
     const hasWaiting = state.queue.some((i) => i.status === 'waiting');
 
